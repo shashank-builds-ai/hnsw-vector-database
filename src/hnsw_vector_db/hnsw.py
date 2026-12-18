@@ -16,6 +16,15 @@ Key parameters:
 - ``ef_search``: beam width while querying. Higher improves recall at
   query time; can be raised per query without rebuilding.
 
+Deletion comes in two flavours. ``delete`` removes a node and its
+edges immediately. ``soft_delete`` instead leaves a *tombstone*: the
+node stays in the graph as a navigation waypoint (so heavy delete
+churn does not tear holes in the graph's connectivity) but is
+invisible to ``len``/``in``/``search`` until ``restore`` brings it
+back or ``compact`` rebuilds the graph from live vectors only,
+dropping every tombstone. This mirrors how production HNSW stores
+handle deletes.
+
 Neighbour selection uses the diversity heuristic from the HNSW paper
 (Malkov & Yashunin, 2016): a candidate is kept only if it is closer to
 the new node than to any already-selected neighbour, which keeps edges
@@ -44,6 +53,7 @@ class _Node:
     unit: Vector = ()  # L2-normalised copy, used by the cosine hot path
     # neighbours[layer] = set of node ids linked at that layer.
     neighbours: list[set[NodeId]] = field(default_factory=list)
+    deleted: bool = False  # tombstone: navigable, but not a live result
 
 
 class HNSWIndex:
@@ -71,18 +81,39 @@ class HNSWIndex:
         self.m = m
         self.ef_construction = ef_construction
         self.ef_search = ef_search
+        self._seed = seed
         self._rng = random.Random(seed)
         self._level_multiplier = 1.0 / math.log(m)
         self._nodes: dict[NodeId, _Node] = {}
         self._entry_point: NodeId | None = None
         self._max_level = -1
+        self._tombstones: set[NodeId] = set()
 
     # -- introspection ---------------------------------------------------
     def __len__(self) -> int:
-        return len(self._nodes)
+        """Number of *live* nodes (tombstones are not counted)."""
+        return len(self._nodes) - len(self._tombstones)
 
     def __contains__(self, node_id: NodeId) -> bool:
-        return node_id in self._nodes
+        return node_id in self._nodes and node_id not in self._tombstones
+
+    @property
+    def tombstone_count(self) -> int:
+        return len(self._tombstones)
+
+    def is_deleted(self, node_id: NodeId) -> bool:
+        """True if ``node_id`` exists but is soft-deleted."""
+        return node_id in self._tombstones
+
+    def deleted_ids(self) -> list[NodeId]:
+        """Soft-deleted ids, in insertion order."""
+        return [nid for nid in self._nodes if nid in self._tombstones]
+
+    def _live_node(self, node_id: NodeId) -> _Node:
+        # Tombstones are invisible through the public introspection API.
+        if node_id in self._tombstones:
+            raise KeyError(f"unknown id {node_id!r} (soft-deleted)")
+        return self._nodes[node_id]
 
     @property
     def entry_point(self) -> NodeId | None:
@@ -93,24 +124,27 @@ class HNSWIndex:
         return self._max_level
 
     def vector_of(self, node_id: NodeId) -> Vector:
-        return self._nodes[node_id].vector
+        return self._live_node(node_id).vector
 
     def level_of(self, node_id: NodeId) -> int:
-        return self._nodes[node_id].level
+        return self._live_node(node_id).level
 
     def degree(self, node_id: NodeId, layer: int = 0) -> int:
-        node = self._nodes[node_id]
+        node = self._live_node(node_id)
         return len(node.neighbours[layer]) if layer <= node.level else 0
 
     def stats(self) -> dict:
         per_layer = [0] * (self._max_level + 1)
         edges = 0
-        for node in self._nodes.values():
+        for node_id, node in self._nodes.items():
             for layer in range(node.level + 1):
-                per_layer[layer] += 1
+                if node_id not in self._tombstones:
+                    per_layer[layer] += 1
                 edges += len(node.neighbours[layer])
         return {
-            "size": len(self._nodes),
+            "size": len(self),
+            "tombstones": len(self._tombstones),
+            "total_nodes": len(self._nodes),
             "dim": self.dim,
             "metric": self.metric,
             "m": self.m,
@@ -243,6 +277,11 @@ class HNSWIndex:
 
     # -- mutation ------------------------------------------------------------
     def insert(self, node_id: NodeId, vector: Sequence[float]) -> None:
+        if node_id in self._tombstones:
+            raise KeyError(
+                f"duplicate id {node_id!r} (soft-deleted); "
+                "use restore(), update(), or compact() first"
+            )
         if node_id in self._nodes:
             raise KeyError(f"duplicate id {node_id!r}; use update() to replace")
         vec = validate_vector(vector, self.dim)
@@ -280,7 +319,14 @@ class HNSWIndex:
             self._entry_point = node_id
 
     def delete(self, node_id: NodeId) -> None:
+        """Hard-delete: remove the node and every edge touching it.
+
+        Works on live and soft-deleted nodes alike. Prefer
+        :meth:`soft_delete` under delete churn; hard removal can
+        disconnect regions of the graph until new inserts re-link them.
+        """
         node = self._nodes.pop(node_id)  # KeyError if missing, by design.
+        self._tombstones.discard(node_id)
         for layer in range(node.level + 1):
             for neighbour in node.neighbours[layer]:
                 self._nodes[neighbour].neighbours[layer].discard(node_id)
@@ -292,8 +338,69 @@ class HNSWIndex:
             self._entry_point = max(self._nodes, key=lambda nid: self._nodes[nid].level)
             self._max_level = self._nodes[self._entry_point].level
 
+    def soft_delete(self, node_id: NodeId) -> None:
+        """Tombstone ``node_id``: hidden from results, kept for navigation.
+
+        The node's edges stay intact, so searches can still route
+        through it; it simply never appears in results and does not
+        count toward ``len``. Undo with :meth:`restore`, or drop all
+        tombstones at once with :meth:`compact`.
+        """
+        if node_id in self._tombstones:
+            raise KeyError(f"unknown id {node_id!r} (already soft-deleted)")
+        node = self._nodes[node_id]  # KeyError if missing, by design.
+        node.deleted = True
+        self._tombstones.add(node_id)
+
+    def restore(self, node_id: NodeId) -> None:
+        """Undo a :meth:`soft_delete`, making the node live again."""
+        if node_id not in self._tombstones:
+            if node_id in self._nodes:
+                raise KeyError(f"id {node_id!r} is not soft-deleted")
+            raise KeyError(f"unknown id {node_id!r}")
+        self._nodes[node_id].deleted = False
+        self._tombstones.discard(node_id)
+
+    def compact(self) -> int:
+        """Rebuild the graph from live vectors, dropping all tombstones.
+
+        Returns the number of tombstones removed (0, and no rebuild,
+        when there are none). Live vectors are re-inserted in their
+        original insertion order into a fresh graph with the same
+        parameters and seed, so compaction is deterministic. This is
+        the periodic-rebuild step production stores run once the
+        tombstone fraction grows large enough to waste search effort.
+        """
+        removed = len(self._tombstones)
+        if not removed:
+            return 0
+        live = [
+            (node_id, node.vector)
+            for node_id, node in self._nodes.items()
+            if node_id not in self._tombstones
+        ]
+        fresh = HNSWIndex(
+            dim=self.dim,
+            metric=self.metric,
+            m=self.m,
+            ef_construction=self.ef_construction,
+            ef_search=self.ef_search,
+            seed=self._seed,
+        )
+        for node_id, vector in live:
+            fresh.insert(node_id, vector)
+        self._nodes = fresh._nodes
+        self._entry_point = fresh._entry_point
+        self._max_level = fresh._max_level
+        self._rng = fresh._rng
+        self._tombstones = set()
+        return removed
+
     def update(self, node_id: NodeId, vector: Sequence[float]) -> None:
-        """Replace a vector in place (delete + re-insert at a fresh level)."""
+        """Replace a vector in place (delete + re-insert at a fresh level).
+
+        Updating a soft-deleted id revives it with the new vector.
+        """
         if node_id not in self._nodes:
             raise KeyError(f"unknown id {node_id!r}")
         validate_vector(vector, self.dim)
@@ -308,15 +415,29 @@ class HNSWIndex:
         if k <= 0:
             raise ValueError("k must be positive")
         vec = validate_vector(query, self.dim)
-        if self._entry_point is None:
+        if self._entry_point is None or len(self) == 0:
             return []
         ef = max(ef_search if ef_search is not None else self.ef_search, k)
         vec, qnorm = self._prepare_query(vec)
         entry = self._entry_point
+        # The entry point (and any node routed through) may be a
+        # tombstone; that is fine for navigation, results filter below.
         for layer in range(self._max_level, 0, -1):
             entry = self._greedy_descend(vec, qnorm, entry, layer)
-        found = self._search_layer(vec, qnorm, [entry], ef, 0)
-        return [(node_id, dist) for dist, node_id in found[:k]]
+        total = len(self._nodes)
+        while True:
+            found = self._search_layer(vec, qnorm, [entry], ef, 0)
+            live = [
+                (node_id, dist)
+                for dist, node_id in found
+                if node_id not in self._tombstones
+            ]
+            # Correct top-k semantics: if tombstones ate into the beam,
+            # widen it and search again rather than returning < k live
+            # results that exist. Terminates at ef >= total nodes.
+            if len(live) >= k or ef >= total:
+                return live[:k]
+            ef = min(total, max(ef + 1, ef * 2))
 
     # -- persistence helpers (used by VectorDatabase) ----------------------------
     def export_state(self) -> dict:
@@ -333,6 +454,7 @@ class HNSWIndex:
                     "vector": list(node.vector),
                     "level": node.level,
                     "neighbours": [sorted(s) for s in node.neighbours],
+                    "deleted": node.deleted,
                 }
                 for node_id, node in self._nodes.items()
             },
@@ -356,7 +478,11 @@ class HNSWIndex:
                 vec_norm=norm(vec),
                 unit=tuple(v / norm(vec) for v in vec) if norm(vec) else vec,
                 neighbours=[set(layer) for layer in raw["neighbours"]],
+                # Older snapshots have no "deleted" key: all live.
+                deleted=bool(raw.get("deleted", False)),
             )
+            if index._nodes[node_id].deleted:
+                index._tombstones.add(node_id)
         index._entry_point = state["entry_point"]
         index._max_level = int(state["max_level"])
         return index

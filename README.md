@@ -30,12 +30,17 @@ you tune with `M`, `efConstruction`, and `efSearch`.
   is very selective, so it never silently drops matches.
 - **Delete / update** — true removal from the graph (entry point is
   re-elected if deleted), in-place vector replacement.
+- **Soft-delete tombstones + compaction** — `soft_delete` hides a
+  record while keeping its node as a navigation waypoint, so delete
+  churn doesn't tear holes in graph connectivity; `restore` undoes
+  it exactly, and `compact()` rebuilds the graph from live vectors
+  only. Search widens its beam past tombstones so top-k stays full.
 - **Persistence** — the whole database, graph structure included,
   saves to JSON atomically and reloads with identical search results.
 - **Benchmark harness** — recall@k and latency vs exact search on
   seeded synthetic clustered vectors (labelled synthetic; numbers
   below are from an actual run, see *Benchmark*).
-- **FastAPI service + CLI demo**, 50 tests, CI on Python 3.11/3.12.
+- **FastAPI service + CLI demo**, 61 tests, CI on Python 3.11/3.12.
 
 ## How HNSW works here
 
@@ -73,7 +78,7 @@ layer 0   o--o--o--o--o--o--o--o--o--o--o--o     every vector, degree ≤ 2M
 pip install -e ".[dev]"
 hnsw-demo              # end-to-end walkthrough
 hnsw-demo benchmark    # recall/latency table vs brute force
-python -m pytest       # 50 tests
+python -m pytest       # 61 tests
 ```
 
 ```python
@@ -103,6 +108,33 @@ curl -X POST localhost:8000/vectors -H 'content-type: application/json' \
 curl -X POST localhost:8000/search -H 'content-type: application/json' \
   -d '{"vector": [0.1, "..."], "k": 10, "filter": {"topic": "rag"}}'
 ```
+
+## Soft-delete, restore, and compaction
+
+Hard deletion rips a node's edges out of the graph; under churn that
+can disconnect regions and hurt recall. Soft deletion instead leaves
+a **tombstone**: the node remains as a navigation waypoint but never
+appears in results, `len`, or `get`. Search automatically widens its
+beam when tombstones eat into it, so a top-10 query still returns 10
+live results when they exist. Tombstones (and their metadata) survive
+save/load, `restore` brings a record back exactly as it was, and
+`compact()` rebuilds the graph from live vectors only — the periodic
+rebuild production stores run once tombstones pile up.
+
+```python
+db.soft_delete("doc-1")        # hidden, still routable, metadata kept
+db.is_deleted("doc-1")         # True;  len(db) drops by one
+db.restore("doc-1")            # back exactly as before
+db.soft_delete("doc-2")
+db.upsert("doc-2", vec, {})    # upsert also revives a tombstoned id
+db.soft_delete("doc-3")
+removed = db.compact()         # rebuild without tombstones -> 1
+```
+
+The same API exists on the bare `HNSWIndex`
+(`soft_delete` / `restore` / `compact` / `tombstone_count` /
+`deleted_ids`), and `stats()` reports `size` (live), `tombstones`,
+and `total_nodes` separately.
 
 ## Demo
 
@@ -160,7 +192,7 @@ src/hnsw_vector_db/
   distance.py   # cosine / euclidean / dot
   api.py        # FastAPI service
   cli.py        # hnsw-demo / hnsw-demo benchmark
-tests/          # 50 tests: index, filters, persistence, benchmark, API
+tests/          # 61 tests: index, filters, tombstones, persistence, benchmark, API
 examples/       # runnable quickstart
 ```
 
@@ -172,9 +204,11 @@ examples/       # runnable quickstart
   vectors, not millions.
 - **Single process, in-memory**: no sharding, replication, WAL, or
   concurrent-writer safety. Persistence is a full JSON snapshot.
-- **Delete** removes edges immediately; heavy delete churn can
-  degrade graph navigability over time (production systems use
-  tombstones + periodic rebuilds).
+- **Hard delete** removes edges immediately; heavy delete churn can
+  degrade graph navigability over time. Prefer `soft_delete`
+  (tombstones) plus periodic `compact()` rebuilds in that regime —
+  at the cost of tombstoned nodes still consuming memory and search
+  effort until compaction runs.
 - **Filtered search** over-fetches and may fall back to an exact scan
   for very selective filters — correct, but latency degrades toward
   brute force in that regime.

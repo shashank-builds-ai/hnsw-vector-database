@@ -12,6 +12,12 @@ until enough records pass the filter. If the pool would have to cover
 the whole collection, it falls back to an exact filtered scan, so a
 filtered query never silently returns fewer than ``k`` matches that
 exist — it just gets slower as the filter gets more selective.
+
+Records can also be soft-deleted (``soft_delete``): the record is
+hidden from ``get``/``search``/``len`` but its node stays in the
+graph as a navigation waypoint and its metadata is retained, so
+``restore`` brings it back exactly as it was. ``compact`` rebuilds
+the graph from live records and drops tombstoned metadata for good.
 """
 
 from __future__ import annotations
@@ -101,6 +107,14 @@ class VectorDatabase:
     def stats(self) -> dict:
         return self._index.stats()
 
+    @property
+    def tombstone_count(self) -> int:
+        return self._index.tombstone_count
+
+    def is_deleted(self, record_id: str) -> bool:
+        """True if ``record_id`` exists but is soft-deleted."""
+        return self._index.is_deleted(record_id)
+
     def get(self, record_id: str) -> tuple[tuple[float, ...], dict[str, Any]] | None:
         if record_id not in self._index:
             return None
@@ -122,7 +136,8 @@ class VectorDatabase:
         vector: Sequence[float],
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        if record_id in self._index:
+        if record_id in self._index or self._index.is_deleted(record_id):
+            # update() also revives a soft-deleted record.
             self._index.update(record_id, vector)
         else:
             self._index.insert(record_id, vector)
@@ -142,8 +157,34 @@ class VectorDatabase:
             self._metadata[record_id] = dict(metadata)
 
     def delete(self, record_id: str) -> None:
+        """Hard-delete a record (live or soft-deleted) and its metadata."""
         self._index.delete(record_id)
         del self._metadata[record_id]
+
+    def soft_delete(self, record_id: str) -> None:
+        """Hide a record without tearing it out of the graph.
+
+        Metadata is retained, so :meth:`restore` is exact; the node
+        remains usable as a search waypoint in the meantime.
+        """
+        self._index.soft_delete(record_id)
+
+    def restore(self, record_id: str) -> None:
+        """Undo :meth:`soft_delete`."""
+        self._index.restore(record_id)
+
+    def compact(self) -> int:
+        """Rebuild the graph from live records; drop tombstones.
+
+        Returns how many soft-deleted records were permanently
+        removed (graph node and metadata). No-op returning 0 when
+        there are no tombstones.
+        """
+        deleted = self._index.deleted_ids()
+        removed = self._index.compact()
+        for record_id in deleted:
+            self._metadata.pop(record_id, None)
+        return removed
 
     # -- query -----------------------------------------------------------------
     def search(
@@ -185,7 +226,8 @@ class VectorDatabase:
                 metadata=dict(self._metadata[rid]),
             )
             for rid in self._metadata
-            if _matches(self._metadata[rid], filter)
+            if not self._index.is_deleted(rid)
+            and _matches(self._metadata[rid], filter)
         ]
         exact.sort(key=lambda result: result.distance)
         return exact[:k]
